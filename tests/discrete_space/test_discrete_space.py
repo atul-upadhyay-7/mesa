@@ -2785,6 +2785,166 @@ def test_select_random_available_cell_consistent_with_available_cells(factory) -
         assert chosen in available_set
 
 
+# ---------------------------------------------------------------------------
+# Section 4 — changing capacity through the grid
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("factory", GRID_FACTORIES)
+def test_set_capacity_updates_count_and_selection(factory) -> None:
+    """Capping a cell through the grid keeps the count and selection honest."""
+    model = make_model()
+    grid = factory(None)
+    cell = grid._celllist[0]
+    total = len(grid._cells)
+    assert grid.available_cell_count == total
+
+    grid.set_capacity(cell, 1)
+    assert cell.capacity == 1
+    assert grid.available_cell_count == total
+
+    make_agent(model).move_to(cell)
+    assert cell.is_full
+    assert grid.available_cell_count == total - 1
+    # the cell that reports full must not come back as available, which an
+    # uncapped grid used to do
+    assert cell not in list(grid.cells_with_capacity)
+    for _ in range(50):
+        assert grid.select_random_cell_with_capacity() is not cell
+
+    cell.agents[0].cell = None
+    assert grid.available_cell_count == total
+    assert cell in list(grid.cells_with_capacity)
+
+
+@pytest.mark.parametrize("factory", GRID_FACTORIES)
+def test_set_capacity_under_occupancy(factory) -> None:
+    """A capacity set below the current occupancy takes effect immediately."""
+    model = make_model()
+    grid = factory(None)
+    cell = grid._celllist[0]
+    total = len(grid._cells)
+    for _ in range(2):
+        make_agent(model).move_to(cell)
+
+    grid.set_capacity(cell, 5)
+    assert grid.available_cell_count == total
+
+    grid.set_capacity(cell, 2)
+    assert cell.is_full
+    assert grid.available_cell_count == total - 1
+
+    grid.set_capacity(cell, None)
+    assert not cell.is_full
+    assert grid.available_cell_count == total
+    assert cell in list(grid.cells_with_capacity)
+
+
+def test_set_capacity_takes_a_collection() -> None:
+    """A cell, a list of cells and a CellCollection are all accepted."""
+    grid = OrthogonalMooreGrid((3, 3), random=random.Random(42))
+    grid.set_capacity(grid.all_cells, 2)
+    assert all(cell.capacity == 2 for cell in grid._cells.values())
+
+    grid.set_capacity(grid._celllist[:3], 1)
+    assert sum(1 for cell in grid._cells.values() if cell.capacity == 1) == 3
+    assert grid.available_cell_count == 9
+
+
+@pytest.mark.parametrize(
+    "bad,error",
+    [(-1, ValueError), ("3", TypeError), (1.5, TypeError), (True, TypeError)],
+)
+def test_set_capacity_validates_capacity(bad, error) -> None:
+    """Capacity goes through the same checks as at construction."""
+    grid = OrthogonalMooreGrid((3, 3), random=random.Random(42))
+    with pytest.raises(error):
+        grid.set_capacity(grid._celllist[0], bad)
+    assert grid._celllist[0].capacity is None
+
+
+def test_set_capacity_rejects_a_foreign_cell() -> None:
+    """A cell from another space is not this grid's to cap."""
+    grid = OrthogonalMooreGrid((3, 3), random=random.Random(42))
+    other = OrthogonalMooreGrid((3, 3), random=random.Random(42))
+    with pytest.raises(CellMissingException):
+        grid.set_capacity(other._celllist[0], 1)
+
+
+def test_cell_capacity_cannot_be_set_directly() -> None:
+    """A direct write would leave the count stale, so it raises and says what to do."""
+    grid = OrthogonalMooreGrid((3, 3), random=random.Random(42))
+    cell = grid._celllist[0]
+    with pytest.raises(AttributeError, match="set_capacity"):
+        cell.capacity = 1
+    assert cell.capacity is None
+    assert grid.available_cell_count == 9
+
+
+@pytest.mark.parametrize("factory", GRID_FACTORIES)
+def test_uncapped_grid_keeps_the_plain_cell_class(factory) -> None:
+    """Nothing capped: no occupancy hooks, and the count is the cell count."""
+    grid = factory(None)
+    assert grid.cell_klass.add_agent is Cell.add_agent
+    assert grid.cell_klass.remove_agent is Cell.remove_agent
+    assert grid.available_cell_count == len(grid._cells)
+    assert grid.cells_with_capacity is grid.all_cells
+    # asking for the count installed nothing, since nothing can be full
+    assert grid.cell_klass.add_agent is Cell.add_agent
+
+
+@pytest.mark.parametrize("factory", GRID_FACTORIES)
+def test_full_cell_count_is_built_on_first_use(factory) -> None:
+    """A capped grid pays nothing until its count is asked for."""
+    grid = factory(1)
+    assert grid.cell_klass.add_agent is Cell.add_agent
+
+    assert grid.available_cell_count == len(grid._cells)
+    assert grid.cell_klass.add_agent is not Cell.add_agent
+
+    model = make_model()
+    make_agent(model).move_to(grid._celllist[0])
+    assert grid.available_cell_count == len(grid._cells) - 1
+
+
+@pytest.mark.parametrize("method", ["deepcopy", "pickle"])
+def test_capacity_index_survives_round_trip(method) -> None:
+    """The count, the cap and the hooks all come back from a copy."""
+    grid = OrthogonalMooreGrid((3, 3), random=random.Random(42))
+    grid.set_capacity(grid._cells[(1, 1)], 1)
+
+    if method == "deepcopy":
+        restored = copy.deepcopy(grid)
+    else:
+        restored = pickle.loads(pickle.dumps(grid))  # noqa: S301
+
+    cell = restored._cells[(1, 1)]
+    assert cell.capacity == 1
+    assert restored.available_cell_count == 9
+
+    # the hooks follow the copied grid, not the original
+    make_agent(make_model()).move_to(cell)
+    assert restored.available_cell_count == 8
+    assert cell not in list(restored.cells_with_capacity)
+    assert grid.available_cell_count == 9
+
+    cell.agents[0].cell = None
+    assert restored.available_cell_count == 9
+
+    with pytest.raises(AttributeError):
+        cell.capacity = 2
+    restored.set_capacity(cell, 2)
+    assert cell.capacity == 2
+
+
+def test_capacity_zero_grid_has_nothing_available() -> None:
+    """A grid capped at zero is full everywhere, without a scan to find out."""
+    grid = OrthogonalMooreGrid((3, 3), capacity=0, random=random.Random(42))
+    assert grid.available_cell_count == 0
+    with pytest.raises(IndexError, match="No available cells"):
+        grid.select_random_cell_with_capacity()
+
+
 def test_cell_is_full_with_capacity_none() -> None:
     """is_full must always be False for a cell with unlimited capacity."""
     cell = Cell(coordinate=(0, 0), capacity=None, random=RNG)
