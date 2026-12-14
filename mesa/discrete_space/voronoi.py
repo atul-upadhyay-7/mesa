@@ -275,8 +275,10 @@ class VoronoiGrid(DiscreteSpace):
             cell.properties["area"] = polygon_area
             if self.capacity is not None:
                 # User provided a fixed capacity — use it directly.
-                cell.capacity = self.capacity
+                # Voronoi keeps no count of full cells, so it writes the slot the
+                # property reads: cell.capacity is read-only for users.
+                cell._capacity = self.capacity
             elif self.capacity_function is not None:
                 # No fixed capacity but a function was provided — derive from area.
-                cell.capacity = self.capacity_function(polygon_area)
+                cell._capacity = self.capacity_function(polygon_area)
             # else: both are None — cell capacity stays None (no limit).
