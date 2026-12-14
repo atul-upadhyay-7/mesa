@@ -41,7 +41,7 @@ class Cell:
         coordinate (Coordinate) : the logical position(or index) of the cell in the discrete space
         position (np.ndarray | None): the physical position of the cell in the discrete space
         agents (List[Agent]): the agents occupying the cell
-        capacity (int): the maximum number of agents that can simultaneously occupy the cell
+        capacity (int): the maximum number of agents that can simultaneously occupy the cell, set through the space
         random (Random): the random number generator
 
     """
@@ -49,12 +49,12 @@ class Cell:
     __slots__ = [
         "__weakref__",
         "_agents",
+        "_capacity",  # maximum number of agents, set through the space
         "_directions",  # built on first use from connections, see directions
         "_empty",
         "_neighborhood_cache",
         "_neighborhood_radius1",
         "_position",  # physical position
-        "capacity",
         "connections",
         "coordinate",  # Logical index
         "properties",
@@ -131,7 +131,7 @@ class Cell:
             CellAgent
         ] = []  # TODO:: change to AgentSet or weakrefs? (neither is very performant, )
         self._empty: bool = True  # a freshly created cell holds no agents
-        self.capacity: int | None = capacity
+        self._capacity: int | None = capacity
         self.properties: dict[
             Coordinate, object
         ] = {}  # fixme still used by voronoi mesh
@@ -171,7 +171,7 @@ class Cell:
             agent (CellAgent): agent to add to this Cell
 
         """
-        if self.capacity is not None and len(self._agents) >= self.capacity:
+        if self._capacity is not None and len(self._agents) >= self._capacity:
             raise CellFullException(self.coordinate)
 
         self._agents.append(agent)
@@ -200,11 +200,29 @@ class Cell:
         return not self._agents
 
     @property
+    def capacity(self) -> int | None:
+        """The maximum number of agents the cell holds, or None for no limit.
+
+        A cell cannot be given a capacity directly: a space may count how many of
+        its cells are full, and a capacity written behind its back would leave
+        that count stale. Use ``space.set_capacity(cells, capacity)`` instead.
+        """
+        return self._capacity
+
+    @capacity.setter
+    def capacity(self, value: int | None) -> None:
+        raise AttributeError(
+            "cell.capacity cannot be set directly: it would leave the space's "
+            "count of full cells stale. Use space.set_capacity(cell, capacity) "
+            "instead."
+        )
+
+    @property
     def is_full(self) -> bool:
         """Returns a bool of the contents of a cell."""
-        if self.capacity is None:
+        if self._capacity is None:
             return False
-        return len(self._agents) >= self.capacity
+        return len(self._agents) >= self._capacity
 
     @property
     def agents(self) -> list[CellAgent]:
