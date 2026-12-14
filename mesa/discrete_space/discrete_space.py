@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import warnings
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from functools import cached_property
 from random import Random
 from typing import TypeVar
@@ -61,6 +62,37 @@ class DiscreteSpace[T: Cell](ABC):
         if capacity < 0:
             raise ValueError(f"capacity must not be negative, got {capacity}.")
         return int(capacity)
+
+    def set_capacity(
+        self, cells: T | Iterable[T], capacity: int | np.integer | None
+    ) -> None:
+        """Set the capacity of one or more cells.
+
+        Capacity is set through the space, never on a cell: a space may count how
+        many of its cells are full, and a capacity written behind its back would
+        leave that count stale. ``cell.capacity = n`` raises for the same reason.
+
+        Args:
+            cells: a cell of this space, or an iterable of them
+            capacity: the maximum number of agents a cell holds, as a Python or
+                NumPy integer, or None for no limit
+
+        Raises:
+            TypeError: if capacity is not an integer or None
+            ValueError: if capacity is negative
+            CellMissingException: if a cell does not belong to this space
+        """
+        capacity = None if capacity is None else self._check_capacity(capacity)
+        if isinstance(cells, Cell):
+            cells = (cells,)
+        for cell in cells:
+            if self._cells.get(cell.coordinate) is not cell:
+                raise CellMissingException(cell.coordinate)
+            self._set_cell_capacity(cell, capacity)
+
+    def _set_cell_capacity(self, cell: T, capacity: int | None) -> None:
+        """Give one cell a capacity, updating whatever the space tracks."""
+        cell._capacity = capacity
 
     def __init__(
         self,
