@@ -56,9 +56,28 @@ def unpickle_gridcell(parent, fields):
     if fields[0]:
         instance.__dict__.update(fields[0])
     for k, v in fields[1].items():
-        setattr(instance, k, v)
+        # Pickles made before the capacity moved behind a read-only property
+        # stored it under the old slot name.
+        setattr(instance, "_capacity" if k == "capacity" else k, v)
 
     return instance
+
+
+class _FullCells:
+    """How many of a grid's cells are at their capacity right now.
+
+    One number is all it takes to answer "how many cells still have room" in O(1)
+    and to know that nothing is available without walking the cells. The grid
+    builds it on first use, and occupancy hooks on the cell class keep it up to
+    date from then on, so a grid whose count is never asked for pays nothing.
+
+    A plain object rather than one with ``__slots__``: a slots class needs its own
+    ``__getstate__`` to pickle at protocol 0 and 1, and grids are pickled at every
+    protocol.
+    """
+
+    def __init__(self, full: int = 0) -> None:
+        self.full = full
 
 
 class Grid(DiscreteSpace[T]):
@@ -134,8 +153,74 @@ class Grid(DiscreteSpace[T]):
             for coord in coordinates
         }
         self._celllist = list(self._cells.values())
+        # Every cell starts with the grid's capacity. The count of full cells is
+        # built on first use, so nothing here costs a grid that never asks.
+        self._capped_cells = len(self._celllist) if self.capacity is not None else 0
+        self._full_cells: _FullCells | None = None
         self._connect_cells()
         self.create_property_layer("empty", default_value=True, dtype=bool)
+
+    def _track_occupancy(self, full_cells: _FullCells) -> None:
+        """Make the cell class report occupancy changes to the full-cell count.
+
+        Installed once, when the count is first built. Until then the count does
+        not exist, so a grid that never asks keeps the plain cell class and its
+        speed.
+        """
+        klass = self.cell_klass
+        if getattr(klass, "_tracks_capacity", False):
+            return
+        add_agent = klass.add_agent
+        remove_agent = klass.remove_agent
+
+        def tracked_add_agent(cell, agent):
+            add_agent(cell, agent)
+            # add_agent refuses to overflow, so a cell that ends up full was not
+            # full before. is_full is spelled out here to keep the hook cheap.
+            capacity = cell._capacity
+            if capacity is not None and len(cell._agents) == capacity:
+                full_cells.full += 1
+
+        def tracked_remove_agent(cell, agent):
+            capacity = cell._capacity
+            was_full = capacity is not None and len(cell._agents) == capacity
+            remove_agent(cell, agent)
+            if was_full:
+                full_cells.full -= 1
+
+        klass.add_agent = tracked_add_agent
+        klass.remove_agent = tracked_remove_agent
+        klass._tracks_capacity = True
+
+    def _set_cell_capacity(self, cell: T, capacity: int | None) -> None:
+        was_capped = cell._capacity is not None
+        was_full = cell.is_full
+        cell._capacity = capacity
+        now_capped = capacity is not None
+        now_full = cell.is_full
+        if now_capped != was_capped:
+            self._capped_cells += 1 if now_capped else -1
+        full_cells = self._full_cells
+        if full_cells is not None and now_full != was_full:
+            full_cells.full += 1 if now_full else -1
+
+    def _build_full_cells(self) -> _FullCells:
+        """Count the full cells and start tracking them.
+
+        Built on first use: a grid that never asks how many cells are available
+        pays nothing for the answer, and every later ask is O(1). The scan also
+        picks up capacities set before the count existed.
+        """
+        capped = full = 0
+        for cell in self._cells.values():
+            if cell._capacity is not None:
+                capped += 1
+                if cell.is_full:
+                    full += 1
+        self._capped_cells = capped
+        self._full_cells = full_cells = _FullCells(full)
+        self._track_occupancy(full_cells)
+        return full_cells
 
     def _create_cell_class(self, base: type[T]) -> type[T]:
         """Create the cell class for this grid.
@@ -470,6 +555,20 @@ class Grid(DiscreteSpace[T]):
         )
 
     @property
+    def available_cell_count(self) -> int:
+        """The number of cells that are not full, counted in O(1).
+
+        The number only, for models that do not need the cells themselves:
+        building :attr:`cells_with_capacity` walks every cell, this does not.
+        """
+        if not self._capped_cells:
+            return len(self._cells)
+        full_cells = self._full_cells
+        if full_cells is None:
+            full_cells = self._build_full_cells()
+        return len(self._cells) - full_cells.full
+
+    @property
     def cells_with_capacity(self) -> CellCollection[T]:
         """Return all cells that have available capacity (i.e. are not full).
 
@@ -482,7 +581,8 @@ class Grid(DiscreteSpace[T]):
         API for models where agents share cells up to a finite limit.
 
         For cells with ``capacity=None`` (unlimited), every cell is always
-        available regardless of how many agents it holds.
+        available regardless of how many agents it holds, unless a capacity was
+        given to it through :meth:`DiscreteSpace.set_capacity`.
 
         Returns:
             CellCollection[T]: All cells where ``len(agents) < capacity``
@@ -496,7 +596,7 @@ class Grid(DiscreteSpace[T]):
             # Count how many cells still have room
             len(list(grid.cells_with_capacity))
         """
-        if self.capacity is None:
+        if self.capacity is None and not self._capped_cells:
             return self.all_cells
         return self.all_cells.select(lambda cell: not cell.is_full)
 
@@ -514,6 +614,16 @@ class Grid(DiscreteSpace[T]):
         """
         random = self.random
         cells = self._celllist
+        # When cells are capped the count knows in O(1) that nothing is left, which
+        # is the one case the probes below cannot settle cheaply.
+        if self._capped_cells:
+            full_cells = self._full_cells
+            if full_cells is None:
+                full_cells = self._build_full_cells()
+            if full_cells.full >= len(self._cells):
+                raise IndexError(
+                    "No available cells exist in the grid: all cells are at full capacity."
+                )
         # Fast path: up to ``_MAX_RANDOM_PROBES`` random samples, O(1) average when
         # the grid is sparse.
         # Fallback: build explicit list, O(n) worst case (mirrors select_random_empty_cell
@@ -598,6 +708,15 @@ class Grid(DiscreteSpace[T]):
                 )
             setattr(self.cell_klass, name, accessor)
             self.cell_klass.property_layers.add(name)
+
+        # The occupancy hooks lived on the cell class that was just replaced.
+        # Older pickles predate the count itself.
+        if not hasattr(self, "_capped_cells"):
+            self._capped_cells = sum(
+                1 for cell in self._cells.values() if cell._capacity is not None
+            )
+        if self._full_cells is not None:
+            self._track_occupancy(self._full_cells)
 
 
 class OrthogonalMooreGrid(Grid[T]):
