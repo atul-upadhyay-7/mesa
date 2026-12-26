@@ -1,0 +1,16 @@
+name: mesa-tutorials
+channels:
+  - conda-forge
+dependencies:
+  - python=3.13
+  - numpy
+  - pip
+  - pip:
+    - nbgitpuller
+    - pandas
+    - matplotlib
+    - seaborn
+    - solara
+    - ..[rec]  # The Mesa checkout Binder builds, so it matches the notebooks
+
+# TODO: Move to pyproject.toml when upstream implemented in https://github.com/jupyterhub/repo2docker/issues/1427

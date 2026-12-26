@@ -1,0 +1,15 @@
+# styles/Mesa/mesa.yml
+extends: substitution
+message: "Use '%s' instead of '%s'."
+level: error
+ignorecase: false
+swap:
+  # Match the brand as a standalone word, not package or module identifiers.
+  '(?<![\w.-])mesa(?![\w.-])': Mesa
+  # MESA: MESA
+  # numpy: NumPy
+  # matplotlib: Matplotlib
+  # pytorch: PyTorch
+  # scikit-learn: scikit-learn
+  # dataframe: DataFrame
+  # python: Python
