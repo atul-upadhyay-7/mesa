@@ -19,7 +19,7 @@ import sys
 import unittest.mock
 import weakref
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import solara
 from IPython.core import page as ipython_page
@@ -39,12 +39,27 @@ class ConsoleEntry:
         output (str): The output of the command
         is_error (bool): Whether the entry represents an error
         is_continuation (bool): Whether the entry is a continuation of previous command
+        figures (list[bytes]): A PNG of each figure the command made
+        model_time (float | None): The model time before the command ran
+        model_time_after (float | None): The model time after it ran
     """
 
     command: str
     output: str = ""
     is_error: bool = False
     is_continuation: bool = False
+    figures: list[bytes] = field(default_factory=list)
+    model_time: float | None = None
+    model_time_after: float | None = None
+
+    @property
+    def model_time_label(self) -> str:
+        """The model time of the command, or the range it moved through."""
+        if self.model_time is None:
+            return "no model"
+        if self.model_time_after is None or self.model_time_after == self.model_time:
+            return f"model time {self.model_time}"
+        return f"model time {self.model_time} to {self.model_time_after}"
 
     def __repr__(self):
         """Return a string representation of the ConsoleEntry."""
@@ -62,6 +77,37 @@ class _ConsoleExitError(Exception):
 def _reject_console_exit(code=None):
     """Raise _ConsoleExitError instead of terminating the Solara server process."""
     raise _ConsoleExitError(code)
+
+
+def _open_figure_numbers() -> set[int]:
+    """The numbers of the figures matplotlib has open, empty without matplotlib."""
+    try:
+        import matplotlib.pyplot as plt  # noqa: PLC0415
+    except ImportError:
+        return set()
+    return set(plt.get_fignums())
+
+
+def _take_new_figures(open_before: set[int]) -> list[bytes]:
+    """Return a PNG of each figure opened since ``open_before`` and close it.
+
+    Closing them keeps a long console session from piling up figures in the
+    server process. Without matplotlib, or with no new figure, this returns
+    nothing.
+    """
+    try:
+        import matplotlib.pyplot as plt  # noqa: PLC0415
+    except ImportError:
+        return []
+
+    pngs = []
+    for number in sorted(set(plt.get_fignums()) - open_before):
+        figure = plt.figure(number)
+        buffer = io.BytesIO()
+        figure.savefig(buffer, format="png")
+        pngs.append(buffer.getvalue())
+        plt.close(figure)
+    return pngs
 
 
 class _MesaInteractiveShell(InteractiveShell):
@@ -108,11 +154,18 @@ class _MesaInteractiveShell(InteractiveShell):
         if clear_ns:
             self.user_ns.clear()
 
-    def run_snippet(self, code: str) -> tuple[str, bool]:
-        """Execute a complete snippet and return ``(combined_output, is_error)``."""
+    def run_snippet(self, code: str) -> tuple[str, bool, list[bytes]]:
+        """Execute a complete snippet.
+
+        Returns:
+            The combined output, whether the snippet failed, and a PNG of each
+            figure it made. Only text reaches the output, so figures are captured
+            separately and closed, and a plot can be shown in the browser.
+        """
         old_stdin = sys.stdin
         sys.stdin = io.StringIO("")
         output_buffer = io.StringIO()
+        open_before = _open_figure_numbers()
         try:
             with (
                 contextlib.redirect_stdout(output_buffer),
@@ -129,10 +182,11 @@ class _MesaInteractiveShell(InteractiveShell):
         finally:
             sys.stdin = old_stdin
 
+        figures = _take_new_figures(open_before)
         is_error = (
             result.error_before_exec is not None or result.error_in_exec is not None
         )
-        return output_buffer.getvalue(), is_error
+        return output_buffer.getvalue(), is_error, figures
 
 
 def _finalize_console_manager(
@@ -196,7 +250,9 @@ class ConsoleManager:
 
     def _finish_buffered_block(self, full_code: str) -> None:
         """Execute ``full_code``, refresh the UI, and collapse buffered history entries."""
-        output, is_error = self.console.run_snippet(full_code)
+        model_time = self._model_time()
+        output, is_error, figures = self.console.run_snippet(full_code)
+        model_time_after = self._model_time()
         force_update()
 
         for _ in range(len(self.buffer) - 1):
@@ -207,6 +263,9 @@ class ConsoleManager:
             self.history[-1].output = output
             self.history[-1].is_error = is_error
             self.history[-1].is_continuation = False
+            self.history[-1].figures = figures
+            self.history[-1].model_time = model_time
+            self.history[-1].model_time_after = model_time_after
         self.buffer = []
 
     def execute_code(
@@ -286,7 +345,9 @@ class ConsoleManager:
             return
 
         if not self.buffer:
-            output, is_error = self.console.run_snippet(code_line)
+            model_time = self._model_time()
+            output, is_error, figures = self.console.run_snippet(code_line)
+            model_time_after = self._model_time()
             force_update()
             self.history.append(
                 ConsoleEntry(
@@ -294,6 +355,9 @@ class ConsoleManager:
                     output=output,
                     is_error=is_error,
                     is_continuation=False,
+                    figures=figures,
+                    model_time=model_time,
+                    model_time_after=model_time_after,
                 )
             )
         else:
@@ -305,6 +369,11 @@ class ConsoleManager:
     def set_model(self, model) -> None:
         """Make ``model`` in the console refer to the given model."""
         self.locals_dict["model"] = model
+
+    def _model_time(self) -> float | None:
+        """The time of the model the console runs against, if it has one."""
+        model = self.locals_dict.get("model")
+        return getattr(model, "time", None)
 
     def clear_console(self) -> None:
         """Clear the console history and reset the console state."""
@@ -412,6 +481,31 @@ def format_output_html(entry):
 
 
 @solara.component
+def FigurePopup(entry: ConsoleEntry):
+    """Show the figures a command made in a popup, stamped with the model time.
+
+    A popup is a snapshot: the figure is never redrawn, so it always shows the
+    model as it was when the command ran, and the label says which time that was.
+    """
+    show, set_show = solara.use_state(False)
+    when = entry.model_time_label
+
+    solara.Button(
+        f"Show figure ({when})",
+        on_click=lambda: set_show(True),
+        text=True,
+        small=True,
+    )
+    with (
+        solara.v.Dialog(v_model=show, on_v_model=set_show, max_width="80%"),
+        solara.Card(f"Figure at {when}"),
+    ):
+        for png in entry.figures:
+            solara.Image(png, format="png")
+        solara.Button("Close", on_click=lambda: set_show(False))
+
+
+@solara.component
 def ConsoleInput(on_submit, on_up, on_down):
     """A solara component for handling console input."""
     input_text, set_input_text = solara.use_state("")
@@ -509,6 +603,8 @@ def CommandConsole(model=None, additional_imports=None):
                     # Not Markdown, which removes inline styles since Solara 1.67. The
                     # text of the entry is escaped by the two functions above.
                     solara.HTML(unsafe_innerHTML=command_html + output_html)
+                    if entry.figures:
+                        FigurePopup(entry)
 
         # Input row that adapts to content above it
         with solara.Row(

@@ -1,12 +1,14 @@
 """Tests for the IPython-backed CommandConsole engine."""
 
 import gc
+import struct
 import subprocess
 import sys
 import warnings
 import weakref
 
 import pytest
+from matplotlib import pyplot as plt
 
 import mesa
 from mesa.visualization.command_console import ConsoleManager
@@ -167,3 +169,79 @@ def test_console_clean_process_exit():
         check=True,
     )
     assert result.stderr == ""
+
+
+def test_console_keeps_a_figure_as_png_on_its_entry():
+    """A figure a command makes is captured as PNG bytes on that entry."""
+    console = ConsoleManager(model=mesa.Model(rng=42))
+    console.execute_code("import matplotlib.pyplot as plt", lambda _: None)
+    console.execute_code("plt.plot([1, 2, 3])", lambda _: None)
+
+    entry = console.get_entries()[-1]
+    assert len(entry.figures) == 1
+    png = entry.figures[0]
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    width, height = struct.unpack(">II", png[16:24])
+    assert width > 0 and height > 0
+    assert entry.model_time == 0.0
+    assert entry.model_time_label == "model time 0.0"
+
+
+def test_console_closes_the_figures_it_captures():
+    """Captured figures are closed, so a long session does not pile them up."""
+    console = ConsoleManager()
+    console.execute_code("import matplotlib.pyplot as plt", lambda _: None)
+    for _ in range(3):
+        console.execute_code("plt.figure()", lambda _: None)
+
+    assert plt.get_fignums() == []
+    assert [len(entry.figures) for entry in console.get_entries()[-3:]] == [1, 1, 1]
+
+
+def test_console_captures_a_figure_from_a_multi_line_block():
+    """A figure made by a buffered block lands on the collapsed entry."""
+    console = ConsoleManager()
+    console.execute_code("import matplotlib.pyplot as plt", lambda _: None)
+    console.execute_code("for size in (2, 3):", lambda _: None)
+    console.execute_code("    plt.figure()", lambda _: None)
+    console.execute_code("", lambda _: None)
+
+    entries = console.get_entries()
+    assert len(entries) == 2
+    assert len(entries[-1].figures) == 2
+    assert plt.get_fignums() == []
+
+
+def test_console_without_matplotlib_still_runs(monkeypatch):
+    """Without matplotlib the console runs code and captures no figure."""
+    console = ConsoleManager()
+    monkeypatch.setitem(sys.modules, "matplotlib", None)
+    monkeypatch.setitem(sys.modules, "matplotlib.pyplot", None)
+
+    console.execute_code("value = 1 + 1", lambda _: None)
+
+    entry = console.get_entries()[-1]
+    assert console.locals_dict["value"] == 2
+    assert entry.figures == []
+    assert entry.model_time is None
+
+
+def test_console_labels_a_command_that_moves_the_model_as_a_range():
+    """A command that advances the model shows both times, not one state."""
+    console = ConsoleManager(model=mesa.Model(rng=1))
+    console.execute_code("import matplotlib.pyplot as plt", lambda _: None)
+    console.execute_code("plt.figure(); model.run_for(5)", lambda _: None)
+
+    entry = console.get_entries()[-1]
+    assert len(entry.figures) == 1
+    assert (entry.model_time, entry.model_time_after) == (0.0, 5.0)
+    assert entry.model_time_label == "model time 0.0 to 5.0"
+
+
+def test_console_labels_a_command_that_leaves_the_model_alone_with_one_time():
+    """A command that does not move the model shows the single time."""
+    console = ConsoleManager(model=mesa.Model(rng=1))
+    console.execute_code("plt.figure()", lambda _: None)
+
+    entry = console.get_entries()[-1]
+    assert entry.model_time_label == "model time 0.0"
